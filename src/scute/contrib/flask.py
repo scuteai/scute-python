@@ -30,7 +30,7 @@ from flask import g, jsonify, request
 from .._client_ip import clean_client_ip
 from ..client import Scute
 from ..errors import InvalidToken
-from ._token import access_token
+from ._token import verify_request
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -47,11 +47,7 @@ class ScuteAuth:
         return self.scute.with_client_ip(ip) if ip else self.scute
 
     def _session(self) -> Any:
-        ids = [self.scute.app_id]
-        if any(k.startswith("sc-access-token__") for k in request.cookies):
-            ids.append(self.scute.tokens.public_app_id)
-        token = access_token(request.headers.get, request.cookies, ids)
-        g.scute_session = self.scute.tokens.verify(token, remote=self.remote)
+        g.scute_session = verify_request(self.scute, request.headers.get, request.cookies, remote=self.remote)
         return g.scute_session
 
     def required(self, view: F) -> F:
