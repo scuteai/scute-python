@@ -31,7 +31,7 @@ from ..authz import Decision
 from ..client import Scute
 from ..errors import InvalidToken
 from ..tokens import Session
-from ._token import access_token
+from ._token import verify_request
 
 
 class ScuteAuth:
@@ -46,12 +46,8 @@ class ScuteAuth:
         return self.scute.with_client_ip(ip) if ip else self.scute
 
     def session(self, request: Request) -> Session:
-        ids = [self.scute.app_id]
-        if any(k.startswith("sc-access-token__") for k in request.cookies):
-            ids.append(self.scute.tokens.public_app_id)
-        token = access_token(request.headers.get, request.cookies, ids)
         try:
-            session = self.scute.tokens.verify(token, remote=self.remote)
+            session = verify_request(self.scute, request.headers.get, request.cookies, remote=self.remote)
         except InvalidToken as e:
             raise HTTPException(status_code=401, detail={"error": str(e), "reason": e.reason}) from e
         request.state.scute_session = session
