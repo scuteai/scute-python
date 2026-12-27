@@ -33,9 +33,12 @@ _MASK = "***"
 #: The tool name a detection in the model's own output is reported under.
 MODEL_OUTPUT = "model"
 #: Content detections go to Scute in batches of this many, this long after the first one queued.
+#: The API takes 120 findings requests a minute per task token: on its own a run sends one a second at most.
 FINDINGS_BATCH = 50
-FINDINGS_DELAY = 0.25
+FINDINGS_DELAY = 1.0
 FINDINGS_KEPT = 500
+#: Marks a queued detection whose batch was throttled once (never sent).
+RETRIED = "_retried"
 
 
 def _epoch(value: Any) -> float | None:
@@ -100,6 +103,7 @@ class Run:
         self._findings_timer: threading.Timer | None = None
         self._findings_off = False
         self._findings_urgent = False
+        self._findings_sent_at = float("-inf")
         self._own_content: Content | None = None
         #: Tool names this run guards (allowed_tools narrows these).
         self.tool_names: list[str] = []
@@ -449,20 +453,29 @@ class Run:
         with self._findings_lock:
             self._findings.append(entry)
             del self._findings[:-FINDINGS_KEPT]
-            # Daemon threads: never keep a process alive on their own.
-            if len(self._findings) >= FINDINGS_BATCH and not self._findings_urgent:
-                # A full batch doesn't wait for the timer.
+            # A full batch doesn't wait for the timer, unless this run sent a
+            # request within the last FINDINGS_DELAY (then the timer takes it).
+            early = (len(self._findings) >= FINDINGS_BATCH and not self._findings_urgent
+                     and time.monotonic() - self._findings_sent_at >= FINDINGS_DELAY)
+            if early:
                 self._findings_urgent = True
-                urgent = threading.Thread(target=self._send_findings, args=(True,), daemon=True)
-                urgent.start()
+        if early:
+            # Daemon threads: never keep a process alive on their own.
+            threading.Thread(target=self._send_findings, args=(False,), daemon=True).start()
         self._schedule_findings()
 
     def _schedule_findings(self) -> None:
         with self._findings_lock:
             if self._findings_timer is None and self._findings:
-                self._findings_timer = threading.Timer(FINDINGS_DELAY, self.flush_findings)
+                self._findings_timer = threading.Timer(FINDINGS_DELAY, self._findings_due)
                 self._findings_timer.daemon = True
                 self._findings_timer.start()
+
+    def _findings_due(self) -> None:
+        """The timer: one request, then again in FINDINGS_DELAY if more is queued."""
+        with self._findings_lock:
+            self._findings_timer = None
+        self._send_findings(False)
 
     def _held_token(self) -> str | None:
         """The task token this run already holds, if it's live. Never starts a task."""
@@ -475,20 +488,24 @@ class Run:
             return str(s["token"]) if s.get("token") and not self._expiring(s) else None
 
     def flush_findings(self) -> None:
-        """Send the content detections still queued for Scute now. They go out on
-        their own shortly after the first one queued; call this before a
-        short-lived process exits. Never raises: a report that fails is dropped.
-        Without a task token (the run hasn't started its task yet) nothing is
-        sent and the queue is kept."""
+        """Send the content detections still queued for Scute now, batch after
+        batch. On their own they go out one request a second, starting a second
+        after the first one queued; call this before a short-lived process
+        exits. Never raises: a report that fails is dropped, except a throttled
+        one (429), which is kept and tried once more a second later. Without a
+        task token (the run hasn't started its task yet) nothing is sent and
+        the queue is kept."""
         with self._findings_lock:
             if self._findings_timer is not None:
                 self._findings_timer.cancel()
                 self._findings_timer = None
-        self._send_findings(False)
+        self._send_findings(True)
 
-    def _send_findings(self, full_only: bool) -> None:
-        """One request per batch, one sender at a time. full_only: leave a
-        partial batch for the timer."""
+    def _send_findings(self, drain: bool) -> None:
+        """One request per batch, one sender at a time. drain: every batch now
+        (flush_findings); otherwise one batch, and the timer takes the rest, so
+        sends on their own stay at one request per FINDINGS_DELAY."""
+        again = False
         with self._findings_send:
             while not (self._findings_off or self.harness.findings_unsupported):
                 try:
@@ -496,30 +513,48 @@ class Run:
                 except Exception:  # noqa: BLE001 - a store that fails means no report, never an error
                     token = None
                 with self._findings_lock:
-                    if token is None or (full_only and len(self._findings) < FINDINGS_BATCH):
-                        self._findings_urgent = False
+                    self._findings_urgent = False
+                    if token is None:
                         break
                     batch = self._findings[:FINDINGS_BATCH]
                     del self._findings[:FINDINGS_BATCH]
                 if not batch:
                     break
+                throttled = False
                 try:
                     client = self.harness.client
                     task = (self._state or {}).get("task_id") or (self._whoami or {}).get("task")
-                    client.http.request("POST", client.auth_path("/agent/findings"), bearer=token,
-                                        body={"findings": [{**f, "task": task} for f in batch]})
+                    self._findings_sent_at = time.monotonic()
+                    body = [{**{k: v for k, v in f.items() if k != RETRIED}, "task": task} for f in batch]
+                    client.http.request("POST", client.auth_path("/agent/findings"), bearer=token, body={"findings": body})
                 except APIError as e:
                     # 404: an API without this endpoint. 401, 403: this run's token can't report.
-                    # Anything else (a refused batch, a throttle) costs that batch only.
+                    # 429: kept and tried once more. Anything else costs that batch only.
                     if e.status == 404:
                         self.harness.findings_unsupported = True
                     elif e.status in (401, 403):
                         self._findings_off = True
+                    elif e.status == 429:
+                        throttled = True
                 except Exception:  # noqa: BLE001, S110 - a report that fails is dropped
                     pass
+                if throttled:
+                    # Back to the front of the queue, once; a batch throttled twice is dropped.
+                    again = True
+                    keep = [{**f, RETRIED: True} for f in batch if not f.get(RETRIED)]
+                    with self._findings_lock:
+                        self._findings[:0] = keep
+                        del self._findings[:-FINDINGS_KEPT]
+                    break
+                if not drain:
+                    with self._findings_lock:
+                        again = bool(self._findings)
+                    break
             if self._findings_off or self.harness.findings_unsupported:
                 with self._findings_lock:
                     self._findings.clear()
+        if again:
+            self._schedule_findings()
 
     def _content_guard(self, options: Mapping[str, Any]) -> Content:
         if options:

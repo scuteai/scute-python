@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from scute.harness import Harness, Run, guards
+from scute.harness import run as run_module
 from scute.harness.detect import detect
 from scute.harness.report import report_kinds
 
@@ -244,6 +245,107 @@ def test_sends_on_its_own_shortly_after_a_detection() -> None:
     assert len(fake.paths(FINDINGS)) == 1
 
 
+def test_the_delay_fits_the_api_limit_of_120_requests_a_minute() -> None:
+    assert run_module.FINDINGS_DELAY == 1.0
+    assert run_module.FINDINGS_BATCH == 50
+    assert run_module.FINDINGS_KEPT == 500
+
+
+def test_on_its_own_a_run_sends_one_request_per_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_module, "FINDINGS_DELAY", 0.3)
+    fake, h = setup()
+    run = started(h)
+    for _ in range(130):
+        run.report_finding(tool="read_file", where="result", action="redacted", kinds={"ssn": 1})
+    # The full batch went out at once; the rest waits for the timer, one request per delay.
+    deadline = time.monotonic() + 5.0
+    while len(fake.paths(FINDINGS)) < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    assert len(fake.paths(FINDINGS)) == 1
+    stamps = [time.monotonic()]
+    while len(fake.paths(FINDINGS)) < 3 and time.monotonic() < deadline:
+        if len(fake.paths(FINDINGS)) > len(stamps):
+            stamps.append(time.monotonic())
+        time.sleep(0.01)
+    assert [len(s.body["findings"]) for s in fake.paths(FINDINGS)] == [50, 50, 30]
+    assert stamps[-1] - stamps[0] >= 0.2  # the second and third request are a delay apart
+    time.sleep(0.5)
+    assert len(fake.paths(FINDINGS)) == 3
+
+
+def test_a_full_batch_right_after_a_request_waits_for_the_timer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_module, "FINDINGS_DELAY", 0.4)
+    fake, h = setup()
+    run = started(h)
+    run.report_finding(tool="read_file", where="result", action="redacted", kinds={"ssn": 1})
+    run.flush_findings()
+    assert len(fake.paths(FINDINGS)) == 1
+    for _ in range(60):
+        run.report_finding(tool="read_file", where="result", action="redacted", kinds={"ssn": 1})
+    time.sleep(0.15)
+    assert len(fake.paths(FINDINGS)) == 1  # no early send within the delay of the last request
+    deadline = time.monotonic() + 5.0
+    while len(fake.paths(FINDINGS)) < 3 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert [len(s.body["findings"]) for s in fake.paths(FINDINGS)] == [1, 50, 10]
+
+
+def test_a_throttled_batch_is_kept_and_tried_once_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_module, "FINDINGS_DELAY", 0.2)
+    fake, h = setup(findings_status=429)
+    run = started(h)
+    run.after("read_file", {}, AWS_ID)
+    run.flush_findings()
+    assert len(fake.paths(FINDINGS)) == 1
+    fake.findings_status = 204
+    deadline = time.monotonic() + 5.0
+    while len(fake.paths(FINDINGS)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    posts = fake.paths(FINDINGS)
+    assert len(posts) == 2  # retried on its own, a delay later
+    assert posts[1].body == posts[0].body
+    assert set(posts[1].body["findings"][0]) == {"tool", "where", "action", "kinds", "task", "at"}
+    time.sleep(0.4)
+    assert len(fake.paths(FINDINGS)) == 2
+
+
+def test_a_batch_throttled_twice_is_dropped_and_a_throttle_stops_the_drain() -> None:
+    fake, h = setup(findings_status=429)
+    run = started(h)
+    for i in range(120):
+        run.report_finding(tool=f"tool_{i}", where="result", action="redacted", kinds={"ssn": 1})
+    time.sleep(0.1)  # the early send of the full batch: throttled, kept
+    run.flush_findings()  # the same first batch again: dropped; the drain stops there
+    posts = fake.paths(FINDINGS)
+    assert len(posts) == 2
+    assert posts[0].body == posts[1].body
+    fake.findings_status = 204
+    run.flush_findings()
+    sent = [f["tool"] for s in fake.paths(FINDINGS)[2:] for f in s.body["findings"]]
+    assert sent == [f"tool_{i}" for i in range(50, 120)]
+
+
+def test_the_cap_holds_when_a_throttled_batch_goes_back() -> None:
+    fake, h = setup()
+    run = h.run(acts_for="user1")
+    for i in range(500):
+        run.report_finding(tool=f"tool_{i}", where="result", action="redacted", kinds={"ssn": 1})
+    time.sleep(0.1)
+    fake.findings_status = 429
+    run.token()
+    run.flush_findings()  # the first 50 are throttled and go back to the front
+    for i in range(500, 530):
+        run.report_finding(tool=f"tool_{i}", where="result", action="redacted", kinds={"ssn": 1})
+    time.sleep(0.1)
+    fake.findings_status = 204
+    before = len(fake.paths(FINDINGS))
+    run.flush_findings()
+    sent = [f["tool"] for s in fake.paths(FINDINGS)[before:] for f in s.body["findings"]]
+    assert len(sent) == 500
+    assert sent[0] == "tool_30" and sent[-1] == "tool_529"
+
+
 def test_a_full_batch_goes_out_in_requests_of_fifty() -> None:
     fake, h = setup()
     run = started(h)
@@ -332,8 +434,8 @@ def test_sends_names_the_api_accepts_whatever_a_provider_calls_its_kinds() -> No
         assert KIND_NAME.match(name)
 
 
-@pytest.mark.parametrize("status", [422, 429, 400, 500])
-def test_drops_a_refused_or_throttled_batch_and_keeps_reporting(status: int) -> None:
+@pytest.mark.parametrize("status", [422, 400, 500])
+def test_drops_a_refused_batch_and_keeps_reporting(status: int) -> None:
     fake, h = setup(findings_status=status)
     run = started(h)
     run.after("read_file", {}, AWS_ID)

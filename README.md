@@ -227,9 +227,13 @@ decision. Your own: `guards.define("no-weekend-refunds", lambda call: ...)`.
   and makes no other API call: until the run has a task token, detections wait
   in a queue (the newest 500 are kept) and go out once it has one. Kind names
   are sent in the form the API accepts (lowercase letters, digits, `_`, `.`,
-  `-`; at most 20 kinds per detection, the rest counted as `other`). A refused
-  or throttled batch is dropped; a `401` or `403` stops reporting for the run,
-  a `404` for the harness. `run.flush_findings()` sends what is queued now.
+  `-`; at most 20 kinds per detection, the rest counted as `other`). On its own
+  a run sends at most one request a second (the API allows 120 a minute per
+  task token): 1 second after the first queued detection, or at once when 50
+  are queued and a second has passed since its last request. A throttled batch
+  (`429`) is kept and tried once more a second later; any other refused batch
+  is dropped; a `401` or `403` stops reporting for the run, a `404` for the
+  harness. `run.flush_findings()` sends everything queued now.
 
 `run.scan(text)` checks text the model wrote: `.text` is the cleaned text,
 `.kinds` the counts. `guard.scan(value, where)` does the same for any value.
