@@ -263,13 +263,12 @@ def test_on_its_own_a_run_sends_one_request_per_delay(monkeypatch: pytest.Monkey
         time.sleep(0.01)
     time.sleep(0.1)
     assert len(fake.paths(FINDINGS)) == 1
-    stamps = [time.monotonic()]
+    seen_first = time.monotonic()
     while len(fake.paths(FINDINGS)) < 3 and time.monotonic() < deadline:
-        if len(fake.paths(FINDINGS)) > len(stamps):
-            stamps.append(time.monotonic())
         time.sleep(0.01)
     assert [len(s.body["findings"]) for s in fake.paths(FINDINGS)] == [50, 50, 30]
-    assert stamps[-1] - stamps[0] >= 0.2  # the second and third request are a delay apart
+    # The third request is two delays (0.6 s) after the first; 0.1 s of that passed before the clock started.
+    assert time.monotonic() - seen_first >= 0.3
     time.sleep(0.5)
     assert len(fake.paths(FINDINGS)) == 3
 
