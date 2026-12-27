@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from ..authz import Decision as EngineDecision
@@ -17,6 +17,7 @@ from ..errors import APIError, ConfigurationError
 from .call import Call
 from .convention import resource_ref
 from .decision import Verdict, describe_call
+from .guards import Content, ContentScan
 
 if TYPE_CHECKING:
     from .core import Harness
@@ -27,6 +28,13 @@ Messages = Sequence[Any] | Callable[[], Sequence[Any]]
 
 HOUR = 3600
 _MASK = "***"
+
+#: The tool name a detection in the model's own output is reported under.
+MODEL_OUTPUT = "model"
+#: Content detections go to Scute in batches of this many, this long after the first one queued.
+FINDINGS_BATCH = 50
+FINDINGS_DELAY = 0.25
+FINDINGS_KEPT = 500
 
 
 def _epoch(value: Any) -> float | None:
@@ -85,6 +93,13 @@ class Run:
         self._identified: set[str] = set()
         self._state: dict[str, Any] | None = None
         self._whoami: dict[str, Any] | None = None
+        self._findings: list[dict[str, Any]] = []
+        self._findings_lock = threading.Lock()
+        self._findings_send = threading.Lock()
+        self._findings_timer: threading.Timer | None = None
+        self._findings_off = False
+        self._findings_urgent = False
+        self._own_content: Content | None = None
         #: Tool names this run guards (allowed_tools narrows these).
         self.tool_names: list[str] = []
         #: The human tools offered to the model (always allowed).
@@ -398,6 +413,97 @@ class Run:
                    or self.harness.spec(n).permission in ceiling]
         return list(dict.fromkeys([*allowed, *self.human_tool_names]))
 
+    # ── Content: model output and detections ──
+
+    def scan(self, text: str, **options: Any) -> ContentScan:
+        """Check text the model wrote before it leaves your app: credentials and
+        the PII kinds of the harness's content guard come back replaced
+        ("[secret removed]") in `.text`, with `.findings` and `.kinds` (counts).
+        Pass guards.content() options to scan with other settings than the
+        guard's. Without a content guard, credentials only.
+
+            text = run.scan(reply).text
+        """
+        guard = self._content_guard(options)
+        scanned = guard.scan(text, "output")
+        if scanned.findings and guard.reports:
+            self.report_finding(tool=MODEL_OUTPUT, where="output", action="redacted", kinds=scanned.kinds)
+        return scanned
+
+    def report_finding(self, *, tool: str, where: str, action: str, kinds: Mapping[str, int]) -> None:
+        """Internal (guards.content): a detection to tell Scute about, as counts
+        per kind, never the text. Queued and sent a moment later in one request,
+        off the tool call's path; only when the harness has credentials (the
+        secret key or a task token)."""
+        if self._findings_off or self.harness.findings_unsupported or not kinds:
+            return
+        if not (self.harness.client.has_secret or self._given_token):
+            return
+        entry = {"tool": str(tool), "where": where, "action": action, "kinds": dict(kinds),
+                 "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+        with self._findings_lock:
+            self._findings.append(entry)
+            del self._findings[:-FINDINGS_KEPT]
+            # Daemon threads: never keep a process alive on their own.
+            if len(self._findings) >= FINDINGS_BATCH and not self._findings_urgent:
+                # A full batch doesn't wait for the timer.
+                self._findings_urgent = True
+                urgent = threading.Thread(target=self._send_findings, args=(True,), daemon=True)
+                urgent.start()
+            if self._findings_timer is None:
+                self._findings_timer = threading.Timer(FINDINGS_DELAY, self.flush_findings)
+                self._findings_timer.daemon = True
+                self._findings_timer.start()
+
+    def flush_findings(self) -> None:
+        """Send the content detections still queued for Scute now. They go out on
+        their own shortly after the first one queued; call this before a
+        short-lived process exits. Never raises: a report that fails is dropped."""
+        with self._findings_lock:
+            if self._findings_timer is not None:
+                self._findings_timer.cancel()
+                self._findings_timer = None
+        self._send_findings(False)
+
+    def _send_findings(self, full_only: bool) -> None:
+        """One request per batch, one sender at a time. full_only: leave a
+        partial batch for the timer."""
+        with self._findings_send:
+            while not (self._findings_off or self.harness.findings_unsupported):
+                with self._findings_lock:
+                    if full_only and len(self._findings) < FINDINGS_BATCH:
+                        self._findings_urgent = False
+                        break
+                    batch = self._findings[:FINDINGS_BATCH]
+                    del self._findings[:FINDINGS_BATCH]
+                if not batch:
+                    break
+                try:
+                    self.token()  # starts the task if there is none yet, so the report can name it
+                    task = self._load().get("task_id") or (self._whoami or {}).get("task")
+                    self._agent_call("POST", "/agent/findings", {"findings": [{**f, "task": task} for f in batch]})
+                except APIError as e:
+                    # 404: an API without this endpoint. Other refusals: this run can't report; stop trying.
+                    if e.status == 404:
+                        self.harness.findings_unsupported = True
+                    elif e.status is not None and 400 <= e.status < 500 and e.status not in (408, 429):
+                        self._findings_off = True
+                except Exception:  # noqa: BLE001, S110 - a report that fails is dropped
+                    pass
+            if self._findings_off or self.harness.findings_unsupported:
+                with self._findings_lock:
+                    self._findings.clear()
+
+    def _content_guard(self, options: Mapping[str, Any]) -> Content:
+        if options:
+            return Content(**options)
+        for guard in self.harness.guards:
+            if isinstance(guard, Content):
+                return guard
+        if self._own_content is None:
+            self._own_content = Content()
+        return self._own_content
+
     def snapshot(self) -> dict[str, Any]:
         """A copy of what this run remembers (counters, task, session,
         verification), with the tokens masked."""
@@ -491,6 +597,8 @@ class Run:
         return str(minted["token"])
 
     def _close(self, verb: str) -> None:
+        # Detections still queued go out while the task token works.
+        self.flush_findings()
         with self._lock:
             s = self._load()
             if s.get("session_id") and (s.get("token") or self._given_token):
