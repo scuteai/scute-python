@@ -223,8 +223,13 @@ decision. Your own: `guards.define("no-weekend-refunds", lambda call: ...)`.
 - `injection` (default `"block"`), `providers`, `mode`: as before.
 - `report` (default `True`): each detection is sent to Scute as counts per
   kind (`POST /v1/auth/:app_id/agent/findings`), never the matched text. Sent
-  in the background, only when the harness has the secret key or a task
-  token. `run.flush_findings()` sends what is queued now.
+  in the background with the run's task token. Reporting never starts a task
+  and makes no other API call: until the run has a task token, detections wait
+  in a queue (the newest 500 are kept) and go out once it has one. Kind names
+  are sent in the form the API accepts (lowercase letters, digits, `_`, `.`,
+  `-`; at most 20 kinds per detection, the rest counted as `other`). A refused
+  or throttled batch is dropped; a `401` or `403` stops reporting for the run,
+  a `404` for the harness. `run.flush_findings()` sends what is queued now.
 
 `run.scan(text)` checks text the model wrote: `.text` is the cleaned text,
 `.kinds` the counts. `guard.scan(value, where)` does the same for any value.

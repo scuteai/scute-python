@@ -18,6 +18,7 @@ from .call import Call
 from .convention import resource_ref
 from .decision import Verdict, describe_call
 from .guards import Content, ContentScan
+from .report import report_kinds, report_tool
 
 if TYPE_CHECKING:
     from .core import Harness
@@ -433,13 +434,17 @@ class Run:
     def report_finding(self, *, tool: str, where: str, action: str, kinds: Mapping[str, int]) -> None:
         """Internal (guards.content): a detection to tell Scute about, as counts
         per kind, never the text. Queued and sent a moment later in one request,
-        off the tool call's path; only when the harness has credentials (the
-        secret key or a task token)."""
-        if self._findings_off or self.harness.findings_unsupported or not kinds:
+        off the tool call's path. Reporting never starts a task: without a live
+        task token the detection waits in the queue (the oldest are dropped past
+        FINDINGS_KEPT) and goes out once the run has one."""
+        if self._findings_off or self.harness.findings_unsupported:
             return
         if not (self.harness.client.has_secret or self._given_token):
             return
-        entry = {"tool": str(tool), "where": where, "action": action, "kinds": dict(kinds),
+        named = report_kinds(kinds)
+        if not named:
+            return
+        entry = {"tool": report_tool(tool), "where": where, "action": action, "kinds": named,
                  "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
         with self._findings_lock:
             self._findings.append(entry)
@@ -450,15 +455,31 @@ class Run:
                 self._findings_urgent = True
                 urgent = threading.Thread(target=self._send_findings, args=(True,), daemon=True)
                 urgent.start()
-            if self._findings_timer is None:
+        self._schedule_findings()
+
+    def _schedule_findings(self) -> None:
+        with self._findings_lock:
+            if self._findings_timer is None and self._findings:
                 self._findings_timer = threading.Timer(FINDINGS_DELAY, self.flush_findings)
                 self._findings_timer.daemon = True
                 self._findings_timer.start()
 
+    def _held_token(self) -> str | None:
+        """The task token this run already holds, if it's live. Never starts a task."""
+        with self._lock:
+            s = self._load()
+            if s.get("closed"):
+                return None
+            if self._given_token:
+                return self._given_token
+            return str(s["token"]) if s.get("token") and not self._expiring(s) else None
+
     def flush_findings(self) -> None:
         """Send the content detections still queued for Scute now. They go out on
         their own shortly after the first one queued; call this before a
-        short-lived process exits. Never raises: a report that fails is dropped."""
+        short-lived process exits. Never raises: a report that fails is dropped.
+        Without a task token (the run hasn't started its task yet) nothing is
+        sent and the queue is kept."""
         with self._findings_lock:
             if self._findings_timer is not None:
                 self._findings_timer.cancel()
@@ -470,8 +491,12 @@ class Run:
         partial batch for the timer."""
         with self._findings_send:
             while not (self._findings_off or self.harness.findings_unsupported):
+                try:
+                    token = self._held_token()
+                except Exception:  # noqa: BLE001 - a store that fails means no report, never an error
+                    token = None
                 with self._findings_lock:
-                    if full_only and len(self._findings) < FINDINGS_BATCH:
+                    if token is None or (full_only and len(self._findings) < FINDINGS_BATCH):
                         self._findings_urgent = False
                         break
                     batch = self._findings[:FINDINGS_BATCH]
@@ -479,14 +504,16 @@ class Run:
                 if not batch:
                     break
                 try:
-                    self.token()  # starts the task if there is none yet, so the report can name it
-                    task = self._load().get("task_id") or (self._whoami or {}).get("task")
-                    self._agent_call("POST", "/agent/findings", {"findings": [{**f, "task": task} for f in batch]})
+                    client = self.harness.client
+                    task = (self._state or {}).get("task_id") or (self._whoami or {}).get("task")
+                    client.http.request("POST", client.auth_path("/agent/findings"), bearer=token,
+                                        body={"findings": [{**f, "task": task} for f in batch]})
                 except APIError as e:
-                    # 404: an API without this endpoint. Other refusals: this run can't report; stop trying.
+                    # 404: an API without this endpoint. 401, 403: this run's token can't report.
+                    # Anything else (a refused batch, a throttle) costs that batch only.
                     if e.status == 404:
                         self.harness.findings_unsupported = True
-                    elif e.status is not None and 400 <= e.status < 500 and e.status not in (408, 429):
+                    elif e.status in (401, 403):
                         self._findings_off = True
                 except Exception:  # noqa: BLE001, S110 - a report that fails is dropped
                     pass
@@ -594,6 +621,8 @@ class Run:
         s.pop("session_id", None)
         self._whoami = None
         self._save()
+        # Detections that waited for a task token can go out now.
+        self._schedule_findings()
         return str(minted["token"])
 
     def _close(self, verb: str) -> None:
