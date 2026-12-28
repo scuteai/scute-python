@@ -54,6 +54,8 @@ class Harness:
         self.client = scute or Scute(app_id, secret, base_url, timeout=timeout, transport=transport)
         self._on_decision = on_decision
         self._on_alert = on_alert
+        #: Internal: the API answered 404 to a findings report (an older API), so none are sent.
+        self.findings_unsupported = False
         self._specs: dict[str, ToolSpec] = {}
         self._lock = threading.Lock()
         self._log_lock = threading.Lock()

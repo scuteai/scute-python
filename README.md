@@ -206,6 +206,38 @@ raises counts as deny. Each guard runs in `enforce`, `monitor` (calls
 `on_alert`, never blocks) or `observe` mode; `on_decision` sees every
 decision. Your own: `guards.define("no-weekend-refunds", lambda call: ...)`.
 
+`guards.content(...)` looks for credentials and personal data with patterns:
+
+- `pii`: any of `ssn`, `card`, `email`, `phone`, `iban`, `ip`, `dob`. Redacted
+  from tool results and model output.
+- `secrets` (default `True`): API keys and tokens (AWS, Google, Azure, Stripe,
+  GitHub, GitLab, Slack, npm, PyPI, SendGrid, Twilio, OpenAI, Anthropic,
+  Scute), JWTs, private key blocks, URLs with a password, and labelled values
+  such as `password=` or `Authorization: Bearer`.
+- `args` (default `"allow"`): personal data in tool arguments. `"redact"`
+  removes it before the tool runs, `"block"` refuses the call.
+- `secrets_in_args` (default `"block"`): `"redact"` removes credentials from
+  the arguments and lets the call run.
+- `placeholders` (default `"kind"`): `"[secret removed]"`; `"detailed"` gives
+  `"[secret:aws_access_key removed]"`.
+- `injection` (default `"block"`), `providers`, `mode`: as before.
+- `report` (default `True`): each detection is sent to Scute as counts per
+  kind (`POST /v1/auth/:app_id/agent/findings`), never the matched text. Sent
+  in the background with the run's task token. Reporting never starts a task
+  and makes no other API call: until the run has a task token, detections wait
+  in a queue (the newest 500 are kept) and go out once it has one. Kind names
+  are sent in the form the API accepts (lowercase letters, digits, `_`, `.`,
+  `-`; at most 20 kinds per detection, the rest counted as `other`). On its own
+  a run sends at most one request a second (the API allows 120 a minute per
+  task token): 1 second after the first queued detection, or at once when 50
+  are queued and a second has passed since its last request. A throttled batch
+  (`429`) is kept and tried once more a second later; any other refused batch
+  is dropped; a `401` or `403` stops reporting for the run, a `404` for the
+  harness. `run.flush_findings()` sends everything queued now.
+
+`run.scan(text)` checks text the model wrote: `.text` is the cleaned text,
+`.kinds` the counts. `guard.scan(value, where)` does the same for any value.
+
 Tool names map to permissions: `refund_invoice` needs `invoice:refund` on the
 invoice named by `invoice_id` (or `invoiceId`, or `id`). The arguments reach
 the engine as `context.args`; the object's attributes come from what Scute

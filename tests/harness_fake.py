@@ -40,6 +40,7 @@ class FakeAgentAPI:
     down: bool = False
     revoked: bool = False  # every agent call answers 401 invalid_task_token
     verification_status: str = "pending"
+    findings_status: int = 204  # the answer to POST /agent/findings
     seen: list[Seen] = field(default_factory=list)
     tasks: int = 0
 
@@ -92,6 +93,8 @@ class FakeAgentAPI:
             ("GET", "/whoami"): lambda: ok({"agent": "support-bot", "task": "task1", "acts_for": "user1", "permissions": [],
                                             "ceiling": self.ceiling}),
             ("POST", "/check"): lambda: self.check(body),
+            ("POST", "/findings"): lambda: httpx.Response(204) if self.findings_status == 204
+            else ok({"error": "no"}, self.findings_status),
             ("POST", "/sessions"): lambda: ok({"id": "sess1", "task_id": "task1", "verified": False}, 201),
             ("POST", "/sessions/sess1/verified"): lambda: ok({"id": "sess1", "verified": True}) if body.get("challenge") == "ch_ok"
             else ok({"error": "That challenge doesn't verify this person", "error_code": "challenge_invalid"}, 422),

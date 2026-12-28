@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from ..authz import Decision as EngineDecision
@@ -17,6 +17,8 @@ from ..errors import APIError, ConfigurationError
 from .call import Call
 from .convention import resource_ref
 from .decision import Verdict, describe_call
+from .guards import Content, ContentScan
+from .report import report_kinds, report_tool
 
 if TYPE_CHECKING:
     from .core import Harness
@@ -27,6 +29,16 @@ Messages = Sequence[Any] | Callable[[], Sequence[Any]]
 
 HOUR = 3600
 _MASK = "***"
+
+#: The tool name a detection in the model's own output is reported under.
+MODEL_OUTPUT = "model"
+#: Content detections go to Scute in batches of this many, this long after the first one queued.
+#: The API takes 120 findings requests a minute per task token: on its own a run sends one a second at most.
+FINDINGS_BATCH = 50
+FINDINGS_DELAY = 1.0
+FINDINGS_KEPT = 500
+#: Marks a queued detection whose batch was throttled once (never sent).
+RETRIED = "_retried"
 
 
 def _epoch(value: Any) -> float | None:
@@ -85,6 +97,14 @@ class Run:
         self._identified: set[str] = set()
         self._state: dict[str, Any] | None = None
         self._whoami: dict[str, Any] | None = None
+        self._findings: list[dict[str, Any]] = []
+        self._findings_lock = threading.Lock()
+        self._findings_send = threading.Lock()
+        self._findings_timer: threading.Timer | None = None
+        self._findings_off = False
+        self._findings_urgent = False
+        self._findings_sent_at = float("-inf")
+        self._own_content: Content | None = None
         #: Tool names this run guards (allowed_tools narrows these).
         self.tool_names: list[str] = []
         #: The human tools offered to the model (always allowed).
@@ -398,6 +418,154 @@ class Run:
                    or self.harness.spec(n).permission in ceiling]
         return list(dict.fromkeys([*allowed, *self.human_tool_names]))
 
+    # ── Content: model output and detections ──
+
+    def scan(self, text: str, **options: Any) -> ContentScan:
+        """Check text the model wrote before it leaves your app: credentials and
+        the PII kinds of the harness's content guard come back replaced
+        ("[secret removed]") in `.text`, with `.findings` and `.kinds` (counts).
+        Pass guards.content() options to scan with other settings than the
+        guard's. Without a content guard, credentials only.
+
+            text = run.scan(reply).text
+        """
+        guard = self._content_guard(options)
+        scanned = guard.scan(text, "output")
+        if scanned.findings and guard.reports:
+            self.report_finding(tool=MODEL_OUTPUT, where="output", action="redacted", kinds=scanned.kinds)
+        return scanned
+
+    def report_finding(self, *, tool: str, where: str, action: str, kinds: Mapping[str, int]) -> None:
+        """Internal (guards.content): a detection to tell Scute about, as counts
+        per kind, never the text. Queued and sent a moment later in one request,
+        off the tool call's path. Reporting never starts a task: without a live
+        task token the detection waits in the queue (the oldest are dropped past
+        FINDINGS_KEPT) and goes out once the run has one."""
+        if self._findings_off or self.harness.findings_unsupported:
+            return
+        if not (self.harness.client.has_secret or self._given_token):
+            return
+        named = report_kinds(kinds)
+        if not named:
+            return
+        entry = {"tool": report_tool(tool), "where": where, "action": action, "kinds": named,
+                 "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+        with self._findings_lock:
+            self._findings.append(entry)
+            del self._findings[:-FINDINGS_KEPT]
+            # A full batch doesn't wait for the timer, unless this run sent a
+            # request within the last FINDINGS_DELAY (then the timer takes it).
+            early = (len(self._findings) >= FINDINGS_BATCH and not self._findings_urgent
+                     and time.monotonic() - self._findings_sent_at >= FINDINGS_DELAY)
+            if early:
+                self._findings_urgent = True
+        if early:
+            # Daemon threads: never keep a process alive on their own.
+            threading.Thread(target=self._send_findings, args=(False,), daemon=True).start()
+        self._schedule_findings()
+
+    def _schedule_findings(self) -> None:
+        with self._findings_lock:
+            if self._findings_timer is None and self._findings:
+                self._findings_timer = threading.Timer(FINDINGS_DELAY, self._findings_due)
+                self._findings_timer.daemon = True
+                self._findings_timer.start()
+
+    def _findings_due(self) -> None:
+        """The timer: one request, then again in FINDINGS_DELAY if more is queued."""
+        with self._findings_lock:
+            self._findings_timer = None
+        self._send_findings(False)
+
+    def _held_token(self) -> str | None:
+        """The task token this run already holds, if it's live. Never starts a task."""
+        with self._lock:
+            s = self._load()
+            if s.get("closed"):
+                return None
+            if self._given_token:
+                return self._given_token
+            return str(s["token"]) if s.get("token") and not self._expiring(s) else None
+
+    def flush_findings(self) -> None:
+        """Send the content detections still queued for Scute now, batch after
+        batch. On their own they go out one request a second, starting a second
+        after the first one queued; call this before a short-lived process
+        exits. Never raises: a report that fails is dropped, except a throttled
+        one (429), which is kept and tried once more a second later. Without a
+        task token (the run hasn't started its task yet) nothing is sent and
+        the queue is kept."""
+        with self._findings_lock:
+            if self._findings_timer is not None:
+                self._findings_timer.cancel()
+                self._findings_timer = None
+        self._send_findings(True)
+
+    def _send_findings(self, drain: bool) -> None:
+        """One request per batch, one sender at a time. drain: every batch now
+        (flush_findings); otherwise one batch, and the timer takes the rest, so
+        sends on their own stay at one request per FINDINGS_DELAY."""
+        again = False
+        with self._findings_send:
+            while not (self._findings_off or self.harness.findings_unsupported):
+                try:
+                    token = self._held_token()
+                except Exception:  # noqa: BLE001 - a store that fails means no report, never an error
+                    token = None
+                with self._findings_lock:
+                    self._findings_urgent = False
+                    if token is None:
+                        break
+                    batch = self._findings[:FINDINGS_BATCH]
+                    del self._findings[:FINDINGS_BATCH]
+                if not batch:
+                    break
+                throttled = False
+                try:
+                    client = self.harness.client
+                    task = (self._state or {}).get("task_id") or (self._whoami or {}).get("task")
+                    self._findings_sent_at = time.monotonic()
+                    body = [{**{k: v for k, v in f.items() if k != RETRIED}, "task": task} for f in batch]
+                    client.http.request("POST", client.auth_path("/agent/findings"), bearer=token, body={"findings": body})
+                except APIError as e:
+                    # 404: an API without this endpoint. 401, 403: this run's token can't report.
+                    # 429: kept and tried once more. Anything else costs that batch only.
+                    if e.status == 404:
+                        self.harness.findings_unsupported = True
+                    elif e.status in (401, 403):
+                        self._findings_off = True
+                    elif e.status == 429:
+                        throttled = True
+                except Exception:  # noqa: BLE001, S110 - a report that fails is dropped
+                    pass
+                if throttled:
+                    # Back to the front of the queue, once; a batch throttled twice is dropped.
+                    again = True
+                    keep = [{**f, RETRIED: True} for f in batch if not f.get(RETRIED)]
+                    with self._findings_lock:
+                        self._findings[:0] = keep
+                        del self._findings[:-FINDINGS_KEPT]
+                    break
+                if not drain:
+                    with self._findings_lock:
+                        again = bool(self._findings)
+                    break
+            if self._findings_off or self.harness.findings_unsupported:
+                with self._findings_lock:
+                    self._findings.clear()
+        if again:
+            self._schedule_findings()
+
+    def _content_guard(self, options: Mapping[str, Any]) -> Content:
+        if options:
+            return Content(**options)
+        for guard in self.harness.guards:
+            if isinstance(guard, Content):
+                return guard
+        if self._own_content is None:
+            self._own_content = Content()
+        return self._own_content
+
     def snapshot(self) -> dict[str, Any]:
         """A copy of what this run remembers (counters, task, session,
         verification), with the tokens masked."""
@@ -488,9 +656,13 @@ class Run:
         s.pop("session_id", None)
         self._whoami = None
         self._save()
+        # Detections that waited for a task token can go out now.
+        self._schedule_findings()
         return str(minted["token"])
 
     def _close(self, verb: str) -> None:
+        # Detections still queued go out while the task token works.
+        self.flush_findings()
         with self._lock:
             s = self._load()
             if s.get("session_id") and (s.get("token") or self._given_token):
